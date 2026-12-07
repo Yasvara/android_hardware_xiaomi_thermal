@@ -40,8 +40,9 @@ const MAX_CHARGING_TIERS: usize  = 12;
 const FCC_HARD_MIN_UA: i64 = 100_000;
 const FCC_HARD_MAX_UA: i64 = 25_000_000;
 
-const DEFAULT_SUSPEND_MC: i64 = 48_000;
-const DEFAULT_RESUME_MC: i64 = 45_000;
+// Above BATT_SAFEGUARD_MC so the 3 A safeguard, not a VBUS cut, handles 48 °C.
+const DEFAULT_SUSPEND_MC: i64 = 50_000;
+const DEFAULT_RESUME_MC: i64 = 47_000;
 
 // ---- SOTA Charge-Pump Silicon Governor (independent of cell fusion) ----
 pub fn cp_governor(cp_mc: i64) -> i64 {
@@ -157,8 +158,9 @@ const FCC_SANE_MIN_UA: i64 = 100_000;
 const FCC_SANE_MAX_UA: i64 = 23_000_000;
 
 // ---- Battery safeguard (called from main.rs) ----
-/// Above this battery temp (mC), force FCC to at most BATT_SAFEGUARD_FCC_UA.
-const BATT_SAFEGUARD_MC: i64 = 45_000;       // 45°C
+/// Above this cell temp (mC), force FCC to at most BATT_SAFEGUARD_FCC_UA.
+/// 48 °C is where the stock JEITA FFC band drops to ~3.2 A.
+const BATT_SAFEGUARD_MC: i64 = 48_000;
 const BATT_SAFEGUARD_FCC_UA: i64 = 3_000_000; // 3 A
 
 // ---- Feedforward (kept from Phase 1.2) ----
@@ -637,9 +639,9 @@ impl SicAlgo {
         // (a) Charge-Pump Governor (clamps ceiling based on charger_therm silicon)
         let target_fcc = target_fcc.min(cp_governor(charger_therm_mc));
 
-        // (b) Hard physical NTC safeguard (caps at 3A when real cell > 45°C)
-        let target_fcc = if cell_mc > 45_000 {
-            target_fcc.min(3_000_000)
+        // (b) Hard cap on the real cell NTC, independent of the tier table.
+        let target_fcc = if cell_mc > BATT_SAFEGUARD_MC {
+            target_fcc.min(BATT_SAFEGUARD_FCC_UA)
         } else {
             target_fcc
         };
@@ -1279,9 +1281,9 @@ mod tests {
     #[test]
     fn sic_battery_safeguard_floor() {
         let mut a = make_algo();
-        // BATT_SAFEGUARD_MC is 45°C and the comparison is strict, so 44°C is
+        // BATT_SAFEGUARD_MC is 48°C and the comparison is strict, so 47°C is
         // deliberately *not* enough to arm the floor.
-        a.update_battery_safeguard(46_000);
+        a.update_battery_safeguard(49_000);
         assert!(a.tier_floor >= 6, "safeguard must set floor ≥ tier 6");
         for t in [30_000, 35_000, 38_000] { run_cycle(&mut a, t); }
         let fcc = settle(&mut a, 38_000);
@@ -1292,14 +1294,14 @@ mod tests {
     #[test]
     fn sic_battery_safeguard_does_not_arm_below_threshold() {
         let mut a = make_algo();
-        a.update_battery_safeguard(44_000);
-        assert_eq!(a.tier_floor, -1, "44°C is under the 45°C safeguard threshold");
+        a.update_battery_safeguard(47_000);
+        assert_eq!(a.tier_floor, -1, "47°C is under the 48°C safeguard threshold");
     }
 
     #[test]
     fn sic_battery_safeguard_releases() {
         let mut a = make_algo();
-        a.update_battery_safeguard(46_000);
+        a.update_battery_safeguard(49_000);
         assert!(a.tier_floor >= 0);
         a.update_battery_safeguard(40_000);
         assert_eq!(a.tier_floor, -1, "safeguard must release at 40°C");
