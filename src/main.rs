@@ -61,11 +61,28 @@ const TAG: &str = "MiThermal";
 /// Polling interval while the screen is on (seconds).
 const POLL_INTERVAL_SECS: u64 = 1;
 
-/// Relaxed polling interval while the screen is off (seconds).
+/// Relaxed polling interval while the screen is off and charging or warm (seconds).
 /// SS + SIC still run (charging control matters most while idle-charging);
 /// only the auxiliary monitors are skipped. The vendor mi_thermald/joyose
 /// stack keeps its full-rate loop with the display off — this doesn't.
 const POLL_INTERVAL_IDLE_SECS: u64 = 3;
+
+/// Deep-idle polling interval while the screen is off, not charging, and cool (seconds).
+const POLL_INTERVAL_DEEP_IDLE_SECS: u64 = 12;
+
+/// VSENSOR0 ceiling (mC) below which screen-off non-charging uses deep-idle polling.
+const DEEP_IDLE_MAX_TEMP_MC: i64 = 35_000; // 35°C VSENSOR0
+
+/// Select the adaptive polling interval (seconds) from screen, charging, and skin state.
+fn select_poll_interval_secs(screen_on: bool, charging: bool, vsensor0_mc: i64) -> u64 {
+    if screen_on {
+        POLL_INTERVAL_SECS
+    } else if !charging && vsensor0_mc < DEEP_IDLE_MAX_TEMP_MC {
+        POLL_INTERVAL_DEEP_IDLE_SECS
+    } else {
+        POLL_INTERVAL_IDLE_SECS
+    }
+}
 
 /// Screen state node — written by GameSpace ThermalController on
 /// ACTION_SCREEN_ON/OFF ("1" = on). Missing node ⇒ assume on.
@@ -143,29 +160,38 @@ fn main() {
     let mut last_poll = Instant::now();
 
     // ---- Phase 3: Main loop ----
-    // Thermal work runs on a 1 Hz (screen-on) / 3 Hz⁻¹ (screen-off) deadline;
-    // only watch the power HAL interaction property when a thermal cap is actually active.
+    // Thermal work runs on a 1s (screen-on) / 3s (screen-off charging or warm) /
+    // 12s (screen-off non-charging with VSENSOR0 < 35°C) deadline.
+    // Watch the power HAL interaction property when a thermal cap is active (for
+    // touch headroom) or during deep-idle sleep (for immediate wake responsiveness).
     loop {
         let now = Instant::now();
         if now >= next_tick {
             let dt_s = now.saturating_duration_since(last_poll).as_secs_f64().max(0.1);
             last_poll = now;
 
-            let now_on = screen_fd
+            screen_on = screen_fd
                 .as_ref()
                 .and_then(|fd| fd.read_int())
                 .map(|v| v != 0)
                 .unwrap_or(true);
-            if now_on != screen_on {
-                screen_on = now_on;
-                let secs = if screen_on { POLL_INTERVAL_SECS } else { POLL_INTERVAL_IDLE_SECS };
-                interval = Duration::from_secs(secs);
-                info!("Screen {} -> {}s poll interval",
-                      if screen_on { "ON" } else { "OFF" }, secs);
-            }
 
             poll_cycle(&mut sensors, &mut sic_algo, &mut monitor, &mut ss_algo,
                        &mut config, &mut budget, &mut policy, screen_on, dt_s);
+
+            let charging = sic_algo.is_charging(sensors.charge_current_ua());
+            let next_secs = select_poll_interval_secs(screen_on, charging, sensors.vsensor0);
+            let next_interval = Duration::from_secs(next_secs);
+            if next_interval != interval {
+                interval = next_interval;
+                info!(
+                    "Poll interval -> {}s (screen={}, charging={}, vsensor0={:.1}°C)",
+                    next_secs,
+                    if screen_on { "ON" } else { "OFF" },
+                    charging,
+                    sensors.vsensor0 as f64 / 1000.0,
+                );
+            }
 
             next_tick += interval;
             if next_tick <= now {
@@ -180,9 +206,20 @@ fn main() {
         ss_algo.set_lift(lift);
         monitor.set_lift(lift);
 
+        let deep_idle = !screen_on && interval > Duration::from_secs(POLL_INTERVAL_IDLE_SECS);
         let deadline = interactive.exhausted_at().map_or(next_tick, |t| t.min(next_tick));
-        if allowed {
+        if allowed || deep_idle {
             interactive.wait(deadline);
+            if deep_idle && Instant::now() < next_tick {
+                let woke = screen_fd
+                    .as_ref()
+                    .and_then(|fd| fd.read_int())
+                    .map(|v| v != 0)
+                    .unwrap_or(true);
+                if woke || sic_algo.is_charging(sensors.charge_current_ua()) {
+                    next_tick = Instant::now();
+                }
+            }
         } else {
             interactive.sleep_until(deadline);
         }
@@ -204,7 +241,7 @@ fn poll_cycle(
     screen_on: bool,
     dt_s: f64,
 ) {
-    // Watch user CPU/GPU caps (0-alloc every cycle) and reload slow config every 5 cycles.
+    // Watch user CPU/GPU caps and config.seq trigger (0-alloc every cycle).
     config.maybe_reload();
 
     if config.take_chg_dirty() {
@@ -315,4 +352,18 @@ fn poll_cycle(
 fn compile_time() -> &'static str {
     // This is filled at compile time
     "2026"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_interval_adapts_to_screen_charging_and_temp() {
+        assert_eq!(select_poll_interval_secs(true, false, 30_000), POLL_INTERVAL_SECS);
+        assert_eq!(select_poll_interval_secs(true, true, 40_000), POLL_INTERVAL_SECS);
+        assert_eq!(select_poll_interval_secs(false, false, 34_999), POLL_INTERVAL_DEEP_IDLE_SECS);
+        assert_eq!(select_poll_interval_secs(false, false, 35_000), POLL_INTERVAL_IDLE_SECS);
+        assert_eq!(select_poll_interval_secs(false, true, 30_000), POLL_INTERVAL_IDLE_SECS);
+    }
 }

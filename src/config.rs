@@ -6,13 +6,15 @@
 //! Optimizations:
 //! - User CPU/GPU ceilings (`persist.sys.mithermal.user_cpu_caps`, `user_gpu_cap`) are watched
 //!   via zero-allocation `PropertyWatcher` every cycle (eliminates Pentas's 2s polling race).
-//! - Slow charging/thermal config properties reload every 5 cycles and set a `chg_dirty` flag
-//!   so `SensorPool::apply_tuning` / `SicAlgo::apply_tuning` never re-scan or clone on steady ticks.
+//! - Slow charging/thermal config properties reload only when `persist.sys.mithermal.config.seq`
+//!   changes (checked via zero-allocation `PropertyWatcher`) and set `chg_dirty` so
+//!   `SensorPool::apply_tuning` / `SicAlgo::apply_tuning` never re-scan or clone on steady ticks.
 
 use log::info;
 use rustutils::android::system_properties::{self, PropertyWatcher};
 
-const PROP_POLL_INTERVAL: u32 = 5;
+/// Sequence/trigger property bumped by callers after updating slow config properties.
+const PROP_CONFIG_SEQ: &str = "persist.sys.mithermal.config.seq";
 
 const PROP_TEMP_LIMIT: &str = "persist.sys.mithermal.temp_limit";
 const PROP_MAX_FCC: &str = "persist.sys.mithermal.max_fcc";
@@ -209,7 +211,8 @@ pub struct Config {
 
     cpu_caps_watcher: PropertyWatcher,
     gpu_cap_watcher: PropertyWatcher,
-    poll_counter: u32,
+    config_seq_watcher: PropertyWatcher,
+    last_config_seq: i64,
 }
 
 impl Config {
@@ -229,21 +232,29 @@ impl Config {
             caps_dirty: true,
             cpu_caps_watcher: PropertyWatcher::new(PROP_USER_CPU_CAPS).expect("prop name"),
             gpu_cap_watcher: PropertyWatcher::new(PROP_USER_GPU_CAP).expect("prop name"),
-            poll_counter: 0,
+            config_seq_watcher: PropertyWatcher::new(PROP_CONFIG_SEQ).expect("prop name"),
+            last_config_seq: 0,
         };
         cfg.force_reload();
+        cfg.last_config_seq = cfg.read_config_seq();
         cfg.poll_user_caps();
         cfg
     }
 
-    /// Zero-allocation per-cycle check of user CPU/GPU clock ceilings, plus 5s slow config reload.
+    /// Zero-allocation per-cycle check of user CPU/GPU clock ceilings and config sequence trigger.
     pub fn maybe_reload(&mut self) {
         self.poll_user_caps();
-        self.poll_counter += 1;
-        if self.poll_counter >= PROP_POLL_INTERVAL {
-            self.poll_counter = 0;
+        let seq = self.read_config_seq();
+        if seq != self.last_config_seq {
+            self.last_config_seq = seq;
             self.force_reload();
         }
+    }
+
+    fn read_config_seq(&mut self) -> i64 {
+        self.config_seq_watcher
+            .read(|_, v| v.trim().parse::<i64>().unwrap_or(0))
+            .unwrap_or(0)
     }
 
     pub fn take_chg_dirty(&mut self) -> bool {
