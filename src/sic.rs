@@ -549,9 +549,15 @@ impl SicAlgo {
         }
         self.prev_charge_current_ua = charge_current_ua;
 
-        let eff = predictive_temp(
+        let mut eff = predictive_temp(
             &self.temp_filter, filtered,
             self.pred_ahead_s, self.pred_gain, self.pred_cap_mc);
+        // During active high-power fast charging (>=8A) with a hot charge pump (>=45°C),
+        // never let a negative Kalman rate blip pull effective temp below filtered temp
+        // and falsely release thermal throttling mid-burst.
+        if charge_current_ua >= 8_000_000 && charger_therm_mc >= 45_000 {
+            eff = eff.max(filtered);
+        }
 
         // ---- Tier selection with hysteresis on predictive effective temp ----
         let new_tier = compute_tier_level(self.active_tiers(), self.tier_level, eff);
@@ -711,6 +717,21 @@ impl SicAlgo {
                 self.feedforward_offset = 0;
             }
         }
+    }
+
+    /// True when a USB/wireless charger is physically online or charging current is flowing.
+    pub fn is_charging(&self, charge_current_ua: i64) -> bool {
+        self.is_plugged_in(true, charge_current_ua)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn applied_fcc_ua(&self) -> i64 {
+        self.applied_fcc
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_plugged_override(&mut self, plugged: Option<bool>) {
+        self.plugged_override = plugged;
     }
 
     /// True when USB or wireless charger is physically online.

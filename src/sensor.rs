@@ -16,13 +16,191 @@ use crate::io::SysfsFd;
 
 // ---- VIRTUAL-SENSOR0 weights (RE'd from decrypt.txt) ----
 // Sensors: battery, pa_therm0, pa_therm1, quiet_therm, charger_therm, wifi_therm, cpu_therm
-// Weight sum = 1000, compensation offset = 1034 mC
+// Positive sum = 1603, negative sum = -661, net sum = 942, compensation offset = 1034 mC.
 const VSENSOR_SENSOR_NAMES: [&str; 7] = [
     "battery", "pa_therm0", "pa_therm1", "quiet_therm",
     "charger_therm", "wifi_therm", "cpu_therm",
 ];
 const VSENSOR_WEIGHTS: [i64; 7] = [242, 424, -165, 715, -228, 222, -268];
 const VSENSOR_COMPENSATION: i64 = 1034; // milli-°C offset
+
+// ---- 120W fast-charging false-droop & transient inversion guards ----
+// Xiaomi's OLS skin regression assigns negative weights to local hotspots
+// (charger_therm=-228, cpu_therm=-268, pa_therm1=-165) calibrated at steady state.
+// Under 120W fast charging (~20-22A), charger_therm spikes +20..35°C in 30-60s while
+// the 6500 mAh pack and chassis lag behind, causing raw VSENSOR0 to falsely DROP
+// by 4-7°C and then abruptly JUMP when heat soaks in or the charge pump throttles.
+const VSENSOR_NEG_EXCESS_MAX_MC: i64 = 4_000;      // max +4.0°C hotspot subtraction at normal load
+const VSENSOR_CHG_NEG_EXCESS_MAX_MC: i64 = 2_000;  // max +2.0°C charger_therm subtraction while fast-charging
+const VSENSOR_CP_COUPLE_THRESH_MC: i64 = 8_000;    // start coupling CP heat into skin above chassis+8°C
+const VSENSOR_CP_COUPLE_GAIN_PERMILLE: i64 = 80;   // 8% of excess CP heat above threshold
+const VSENSOR_CP_COUPLE_MAX_MC: i64 = 3_000;       // cap CP-to-skin lead coupling at +3.0°C
+
+/// Charging current threshold (µA) above which fast-charge false-droop guards engage.
+pub(crate) const FAST_CHARGE_CURRENT_UA: i64 = 5_000_000; // 5 A (~22 W+)
+/// High-power charging threshold (µA) where board-referred temp leads the slow cell NTC.
+const HIGH_POWER_CHARGE_CURRENT_UA: i64 = 8_000_000; // 8 A (~35 W..120 W)
+/// Max physically plausible cell cooling rate (mC/s) while >=5A is actively heating
+/// the pack and board/charge-pump thermistors are hot or rising.
+const FAST_CHARGE_MAX_COOL_RATE_MC_PER_S: f64 = 15.0; // -0.015 °C/s (-0.9 °C/min)
+const DROOP_LOG_PERIOD: u32 = 15;
+
+/// Compute raw VSENSOR0 skin temperature (mC) from the 7 constituent thermal zones.
+///
+/// Preserves exact stock OLS calibration at idle/steady state while preventing
+/// non-minimum-phase temperature drops (false cooling) when `charger_therm` or
+/// `cpu_therm` spikes rapidly during 120W fast charging or burst loads.
+pub(crate) fn compute_vsensor0_raw(
+    readings: &[Option<i64>; 7],
+    fast_charging: bool,
+) -> Option<i64> {
+    let mut pos_sum: i64 = 0;
+    let mut pos_w: i64 = 0;
+    let mut valid_count = 0usize;
+
+    for (i, &reading) in readings.iter().enumerate() {
+        if let Some(raw_mc) = reading {
+            valid_count += 1;
+            if VSENSOR_WEIGHTS[i] > 0 {
+                pos_sum += raw_mc * VSENSOR_WEIGHTS[i];
+                pos_w += VSENSOR_WEIGHTS[i];
+            }
+        }
+    }
+    if valid_count < 3 || pos_w <= 0 {
+        return None;
+    }
+
+    let t_pos = pos_sum / pos_w;
+
+    let mut weighted_sum: i64 = 0;
+    let mut active_weight_sum: i64 = 0;
+    for (i, &reading) in readings.iter().enumerate() {
+        let Some(raw_mc) = reading else { continue };
+        let w = VSENSOR_WEIGHTS[i];
+        let eff_mc = if w < 0 {
+            let max_excess = if i == 4 && fast_charging {
+                VSENSOR_CHG_NEG_EXCESS_MAX_MC
+            } else {
+                VSENSOR_NEG_EXCESS_MAX_MC
+            };
+            raw_mc.min(t_pos + max_excess)
+        } else {
+            raw_mc
+        };
+        weighted_sum += eff_mc * w;
+        active_weight_sum += w;
+    }
+
+    if active_weight_sum <= 0 {
+        return None;
+    }
+
+    let mut raw_vsensor = weighted_sum / active_weight_sum + VSENSOR_COMPENSATION;
+
+    if fast_charging {
+        if let Some(cp_mc) = readings[4] {
+            let cp_excess = (cp_mc - (t_pos + VSENSOR_CP_COUPLE_THRESH_MC)).max(0);
+            let cp_couple = ((cp_excess * VSENSOR_CP_COUPLE_GAIN_PERMILLE) / 1000)
+                .min(VSENSOR_CP_COUPLE_MAX_MC);
+            raw_vsensor += cp_couple;
+        }
+        if let Some(batt_mc) = readings[0] {
+            raw_vsensor = raw_vsensor.max(batt_mc);
+        }
+    }
+
+    Some(raw_vsensor)
+}
+
+/// Cross-validates `cell_temp` against `board_temp` (`batt_therm`) and `charger_therm`
+/// during high-current fast charging (up to 120W / 22A) so transient NTC ground-bounce
+/// droop or cell thermal lag cannot falsely report cooling and delay SIC throttling.
+pub(crate) struct ChargeTempGuard {
+    guarded_cell_mc: Option<i64>,
+    prev_board_mc: Option<i64>,
+    prev_pump_mc: Option<i64>,
+}
+
+impl ChargeTempGuard {
+    pub(crate) fn new() -> Self {
+        Self {
+            guarded_cell_mc: None,
+            prev_board_mc: None,
+            prev_pump_mc: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fuse(
+        &mut self,
+        cell_mc: i64,
+        board_mc: i64,
+        pump_mc: i64,
+        board_offset_mc: i64,
+        w_cell: i64,
+        w_board: i64,
+        charge_current_ua: i64,
+        dt_s: f64,
+    ) -> (i64, i64, bool) {
+        let fast_charging = charge_current_ua >= FAST_CHARGE_CURRENT_UA;
+        let high_power = charge_current_ua >= HIGH_POWER_CHARGE_CURRENT_UA;
+        let board_rising = self.prev_board_mc.is_some_and(|p| board_mc > p);
+        let pump_rising = self.prev_pump_mc.is_some_and(|p| pump_mc > p);
+        let board_or_pump_hot = pump_mc >= cell_mc + 5_000
+            || board_mc >= cell_mc + 3_000
+            || board_rising
+            || pump_rising;
+
+        let mut droop_detected = false;
+        let effective_cell = match self.guarded_cell_mc {
+            Some(prev) if fast_charging && board_or_pump_hot && cell_mc < prev => {
+                let dt = if dt_s.is_finite() { dt_s.clamp(0.1, 10.0) } else { 1.0 };
+                let max_drop = (FAST_CHARGE_MAX_COOL_RATE_MC_PER_S * dt).round() as i64;
+                let floor = prev - max_drop.max(1);
+                if cell_mc < floor {
+                    droop_detected = true;
+                    floor
+                } else {
+                    cell_mc
+                }
+            }
+            _ => cell_mc,
+        };
+
+        self.guarded_cell_mc = Some(effective_cell);
+        self.prev_board_mc = Some(board_mc);
+        self.prev_pump_mc = Some(pump_mc);
+
+        let board_referred = board_mc - board_offset_mc;
+        let board_term = if fast_charging {
+            board_referred.max(effective_cell)
+        } else {
+            board_referred
+        };
+
+        let wdiv = w_cell + w_board;
+        let mut charge_temp = if wdiv > 0 {
+            (effective_cell * w_cell + board_term * w_board) / wdiv
+        } else {
+            effective_cell
+        };
+
+        if high_power && board_referred > effective_cell {
+            // Under 35-120W charging, board thermistor heats 1-3 min before the
+            // 6500 mAh cell core catches up. Lift charge_temp smoothly toward
+            // board_referred (and full board_referred if cell NTC is actively drooping).
+            let lead_floor = if droop_detected {
+                board_referred
+            } else {
+                (effective_cell + board_referred) / 2
+            };
+            charge_temp = charge_temp.max(lead_floor);
+        }
+
+        (charge_temp, effective_cell, droop_detected)
+    }
+}
 
 const CELL_NAME_FALLBACK: &str = "battery";
 const BOARD_NAME_FALLBACK: &str = "batt_therm";
@@ -182,6 +360,10 @@ pub struct SensorPool {
     voltage_now_fd: Option<SysfsFd>,
     pub battery_current_ua: i64,
     pub battery_voltage_uv: i64,
+
+    // ---- Fast-charge false-droop guard ----
+    charge_temp_guard: ChargeTempGuard,
+    droop_log_counter: u32,
 }
 
 impl SensorPool {
@@ -259,6 +441,8 @@ impl SensorPool {
             voltage_now_fd: SysfsFd::open_ro(BATTERY_VOLTAGE_PATH),
             battery_current_ua: 0,
             battery_voltage_uv: 0,
+            charge_temp_guard: ChargeTempGuard::new(),
+            droop_log_counter: 0,
         }
     }
 
@@ -270,21 +454,34 @@ impl SensorPool {
     /// Read all active sensors and advance Kalman filters with true elapsed `dt_s`.
     /// ZERO heap allocation; deduplicates `battery` and `charger_therm` reads.
     pub fn poll_dt(&mut self, dt_s: f64) {
-        let mut weighted_sum: i64 = 0;
-        let mut active_weight_sum: i64 = 0;
+        // Read pack current/voltage first so fast-charging guards use fresh telemetry.
+        if let Some(ref fd) = self.current_now_fd {
+            if let Some(v) = fd.read_int() {
+                self.battery_current_ua = v;
+            }
+        }
+        if let Some(ref fd) = self.voltage_now_fd {
+            if let Some(v) = fd.read_int() {
+                self.battery_voltage_uv = v;
+            }
+        }
+
+        let charge_current_ua = self.charge_current_ua();
+        let fast_charging = charge_current_ua >= FAST_CHARGE_CURRENT_UA;
+
+        let mut readings: [Option<i64>; 7] = [None; 7];
         let mut valid_count = 0usize;
 
         let mut cell_read = false;
         let mut board_read = false;
         let mut pump_read = false;
 
-        for (&idx, &weight) in self.vsensor_indices.iter().zip(VSENSOR_WEIGHTS.iter()) {
+        for (slot, &idx) in self.vsensor_indices.iter().enumerate() {
             if idx < 0 {
                 continue;
             }
             if let Some(raw_mc) = self.zones[idx as usize].read_int() {
-                weighted_sum += raw_mc * weight;
-                active_weight_sum += weight;
+                readings[slot] = Some(raw_mc);
                 valid_count += 1;
 
                 if idx == self.battery_zone_idx {
@@ -303,14 +500,6 @@ impl SensorPool {
                     pump_read = true;
                 }
             }
-        }
-
-        if valid_count >= 3 && active_weight_sum > 0 {
-            let raw_vsensor = weighted_sum / active_weight_sum + VSENSOR_COMPENSATION;
-            self.vsensor0 = self.vsensor_fused_filter.update_dt(raw_vsensor, dt_s);
-        } else if self.battery_zone_idx >= 0 {
-            self.vsensor0 = self.vsensor_fused_filter.update_dt(self.battery_temp + 2000, dt_s);
-            warn!("VSENSOR0 degraded: only {} sensors valid, fallback to battery temp", valid_count);
         }
 
         // Only read charging role zones not already captured in the VSENSOR0 pass.
@@ -334,23 +523,43 @@ impl SensorPool {
             }
         }
 
-        let board_referred = self.board_temp - self.board_offset_mc;
-        let wdiv = self.w_cell + self.w_board;
-        self.charge_temp = if wdiv > 0 {
-            (self.cell_temp * self.w_cell + board_referred * self.w_board) / wdiv
+        // Cross-validate cell NTC against board/charge-pump BEFORE VSENSOR0 fusion
+        // so a high-current battery NTC droop cannot drag down either charge_temp or VSENSOR0.
+        let (fused_charge_temp, effective_cell_mc, droop_detected) = self.charge_temp_guard.fuse(
+            self.cell_temp,
+            self.board_temp,
+            self.charger_therm,
+            self.board_offset_mc,
+            self.w_cell,
+            self.w_board,
+            charge_current_ua,
+            dt_s,
+        );
+        self.charge_temp = fused_charge_temp;
+        if droop_detected {
+            if readings[0].is_some() {
+                readings[0] = Some(effective_cell_mc);
+            }
+            if self.droop_log_counter % DROOP_LOG_PERIOD == 0 {
+                warn!(
+                    "Sensor: false cell droop rejected during {:.1}A fast charge (cell={:.1}°C board={:.1}°C cp={:.1}°C -> cT={:.1}°C)",
+                    charge_current_ua as f64 / 1_000_000.0,
+                    self.cell_temp as f64 / 1000.0,
+                    self.board_temp as f64 / 1000.0,
+                    self.charger_therm as f64 / 1000.0,
+                    self.charge_temp as f64 / 1000.0,
+                );
+            }
+            self.droop_log_counter = self.droop_log_counter.wrapping_add(1);
         } else {
-            self.cell_temp
-        };
-
-        if let Some(ref fd) = self.current_now_fd {
-            if let Some(v) = fd.read_int() {
-                self.battery_current_ua = v;
-            }
+            self.droop_log_counter = 0;
         }
-        if let Some(ref fd) = self.voltage_now_fd {
-            if let Some(v) = fd.read_int() {
-                self.battery_voltage_uv = v;
-            }
+
+        if let Some(raw_vsensor) = compute_vsensor0_raw(&readings, fast_charging) {
+            self.vsensor0 = self.vsensor_fused_filter.update_dt(raw_vsensor, dt_s);
+        } else if self.battery_zone_idx >= 0 {
+            self.vsensor0 = self.vsensor_fused_filter.update_dt(effective_cell_mc + 2000, dt_s);
+            warn!("VSENSOR0 degraded: only {} sensors valid, fallback to battery temp", valid_count);
         }
     }
 
@@ -464,5 +673,123 @@ mod tests {
         assert!(vsensor > 20_000 && vsensor < 60_000,
             "vsensor {} implausible (stuck at 25°C?)", vsensor);
         assert_eq!(vsensor, 27_756);
+    }
+
+    #[test]
+    fn vsensor0_idle_matches_stock_ols() {
+        // Real idle readings captured on POCO F7 (onyx):
+        // battery=34.8, pa0=36.8, pa1=37.2, quiet=37.0, charger=38.2, wifi=37.0, cpu=38.6
+        let readings = [
+            Some(34_800), Some(36_800), Some(37_200), Some(37_000),
+            Some(38_200), Some(37_000), Some(38_600),
+        ];
+        let mut stock_sum = 0i64;
+        let mut stock_w = 0i64;
+        for (r, &w) in readings.iter().zip(VSENSOR_WEIGHTS.iter()) {
+            stock_sum += r.unwrap() * w;
+            stock_w += w;
+        }
+        let stock = stock_sum / stock_w + VSENSOR_COMPENSATION;
+        let guarded = compute_vsensor0_raw(&readings, false).unwrap();
+        assert_eq!(guarded, stock, "idle VSENSOR0 must preserve exact stock OLS calibration");
+    }
+
+    #[test]
+    fn vsensor0_no_false_drop_under_120w_charger_spike() {
+        // Baseline before plugging 120W charger.
+        let idle = [
+            Some(35_000), Some(36_500), Some(36_800), Some(36_500),
+            Some(37_500), Some(36_500), Some(37_500),
+        ];
+        let base = compute_vsensor0_raw(&idle, false).unwrap();
+
+        // 45s into 120W fast charging: charger_therm surges +28°C (37.5 -> 65.5°C)
+        // while 6500 mAh pack and chassis only rose +0.8°C.
+        let surge = [
+            Some(35_800), Some(37_300), Some(37_500), Some(37_300),
+            Some(65_500), Some(37_200), Some(38_000),
+        ];
+
+        // Prove raw unguarded stock OLS falsely drops by >5°C.
+        let raw_stock = surge.iter().zip(VSENSOR_WEIGHTS.iter())
+            .map(|(r, &w)| r.unwrap() * w).sum::<i64>()
+            / VSENSOR_WEIGHTS.iter().sum::<i64>()
+            + VSENSOR_COMPENSATION;
+        assert!(
+            raw_stock < base - 5_000,
+            "stock OLS should reproduce the >5°C false drop (base={} raw={})",
+            base, raw_stock
+        );
+
+        // Guarded VSENSOR0 must NOT drop — it should rise smoothly above baseline.
+        let guarded = compute_vsensor0_raw(&surge, true).unwrap();
+        assert!(
+            guarded >= base,
+            "120W charger spike falsely dropped VSENSOR0: base={} -> guarded={}",
+            base, guarded
+        );
+    }
+
+    #[test]
+    fn vsensor0_no_sudden_jump_when_120w_cp_throttles() {
+        // Peak 120W heat soak right before CP governor throttles:
+        // chassis at 41.5°C, charger_therm at 65°C.
+        let pre_throttle = [
+            Some(40_500), Some(41_800), Some(41_500), Some(41_600),
+            Some(65_000), Some(41_200), Some(42_000),
+        ];
+        // 15s after CP throttles: charger_therm cools rapidly 65°C -> 46°C while chassis stays 41.8°C.
+        let post_throttle = [
+            Some(40_800), Some(42_000), Some(41_700), Some(41_800),
+            Some(46_000), Some(41_400), Some(42_000),
+        ];
+
+        let before = compute_vsensor0_raw(&pre_throttle, true).unwrap();
+        let after = compute_vsensor0_raw(&post_throttle, true).unwrap();
+        let jump = after - before;
+        assert!(
+            jump.abs() < 1_500,
+            "VSENSOR0 jumped unexpectedly on CP throttle: before={} after={} (delta={})",
+            before, after, jump
+        );
+    }
+
+    #[test]
+    fn charge_temp_rejects_false_ntc_droop_at_120w() {
+        let mut guard = ChargeTempGuard::new();
+        // Seed at 36.0°C cell, 39.0°C board, 39.0°C CP before 120W ramp.
+        let (t0, _, droop0) = guard.fuse(36_000, 39_000, 39_000, 6_000, 800, 200, 1_000_000, 1.0);
+        assert!(!droop0);
+        assert!(t0 >= 35_000);
+
+        // 120W (20A) kicks in: cell NTC falsely droops 36°C -> 31°C (-5°C) while
+        // batt_therm rises to 48°C and charger_therm rises to 62°C.
+        let mut min_ct = i64::MAX;
+        let mut saw_droop = false;
+        for sec in 1..=20 {
+            let fake_cell = 36_000 - (sec * 250).min(5_000);
+            let board = 39_000 + sec * 450; // 39 -> 48°C
+            let pump = 39_000 + sec * 1_150; // 39 -> 62°C
+            let (ct, _, droop) = guard.fuse(
+                fake_cell, board, pump, 6_000, 800, 200, 20_000_000, 1.0,
+            );
+            saw_droop |= droop;
+            min_ct = min_ct.min(ct);
+        }
+        assert!(saw_droop, "ChargeTempGuard must detect false cell NTC droop under 20A");
+        assert!(
+            min_ct >= 35_500,
+            "charge_temp must not drop under false NTC droop (min_ct={})",
+            min_ct
+        );
+
+        // Unplug (0A) and cool down: guard must immediately release and track real cooling.
+        let (t_cool, _, droop_cool) = guard.fuse(32_000, 34_000, 33_000, 6_000, 800, 200, 0, 1.0);
+        assert!(!droop_cool);
+        assert!(
+            t_cool <= 32_000,
+            "unplugged cooling must not stay latched high (t_cool={})",
+            t_cool
+        );
     }
 }

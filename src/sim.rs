@@ -16,7 +16,8 @@
 //! ±150 mC sensor noise, and frame-rate / 1%-low FPS pacing under fluctuating game workloads.
 
 use crate::monitor::MonitorAlgo;
-use crate::sensor::KalmanFilter;
+use crate::sensor::{compute_vsensor0_raw, ChargeTempGuard, KalmanFilter, FAST_CHARGE_CURRENT_UA};
+use crate::sic::SicAlgo;
 use crate::ss::SsAlgo;
 
 // ── Real SM8735 (`onyx`) OPP tables verified from /sys/devices/system/cpu/cpufreq & kgsl ──
@@ -614,4 +615,335 @@ fn sim_gaming_efficiency_ceilings_and_user_target() {
     daily.set_game_target(36_000);
     for _ in 0..5 { daily.run_predictive_dt(38_000, 0.0, 1.0); }
     assert_eq!(daily.applied_caps_khz(), HW_MAX_CPU);
+}
+
+/// 4-node RC thermal + electrical plant calibrated from live `onyx` (POCO F7, SM8735)
+/// `/proc/device-tree/soc/mca_strategy_quick_charge`, `mca_quick_charge_batt_para_gbl`,
+/// `mca_platform_cp`, and `/sys/class/xm_power/jeita_table`:
+/// - Cell: 1S 6500 mAh Si-C (`charge_full_design = 6500000 µAh`), R_int ≈ 15 mΩ
+/// - Quick charge DT: `max_power = 120000 mW`, `div_max_curr = [5000, 12000, 22000] mA`
+/// - Charge pump DT: `cp-num = 1` (`cp_master` single pump) with `vfc_iout_fsw_map`
+///   switching frequency steps (750/600/450/350/300 kHz)
+/// - FFC 4-stage voltage taper (`ffc_para_20_35/35_40/40_48`):
+///   <=4450 mV -> 22.0 A, <=4520 mV -> 16.0 A, <=4560 mV -> 12.4 A, <=4580 mV -> 9.525 A
+/// - JEITA 48..55°C cliff: 3.175 A (`ffc`) / 0 A at >=55°C
+/// - Idle thermal offsets anchored to live `cf49eff5` thermal_zones (`batt_therm` +2.3°C,
+///   `charger_therm` +2.2°C, `quiet_therm` +1.3°C, `pa_therm0` +1.0°C above `battery`)
+struct FastCharge120WPlant {
+    ambient_c: f64,
+    t_cp_c: f64,
+    t_board_c: f64,
+    t_cell_c: f64,
+    t_chassis_c: f64,
+    soc: f64, // 0.0..1.0 of 6500 mAh Si-C cell
+}
+
+impl FastCharge120WPlant {
+    const CAP_AH: f64 = 6.5;            // DT / sysfs charge_full_design = 6500000 µAh
+    const DT_MAX_POWER_W: f64 = 120.0;  // DT mca_strategy_quick_charge/max_power = 120000 mW
+    const DT_DIV4_MAX_A: f64 = 22.0;    // DT div_max_curr = [5000, 12000, 22000] mA
+    const R_INT_OHM: f64 = 0.015;       // ~15 mΩ 1S 6500 mAh Si-C pack impedance
+
+    fn new(ambient_c: f64, start_cell_c: f64, start_soc: f64) -> Self {
+        // Offsets matched to live onyx idle thermal_zones (battery=32.7, batt_therm=35.0,
+        // charger_therm=35.0, quiet_therm=34.0, pa_therm0=33.7).
+        Self {
+            ambient_c,
+            t_cp_c: start_cell_c + 2.2,
+            t_board_c: start_cell_c + 2.3,
+            t_cell_c: start_cell_c,
+            t_chassis_c: start_cell_c + 1.3,
+            soc: start_soc.clamp(0.05, 0.99),
+        }
+    }
+
+    /// Approximate 1S Si-C open-circuit voltage (V) from SoC (0.0..1.0).
+    fn v_ocv(&self) -> f64 {
+        3.62 + 0.84 * self.soc
+    }
+
+    /// DT `mca_quick_charge_batt_para_gbl/ffc_para_{20_35,35_40,40_48}` + `jeita_table`
+    /// hardware current ceiling (A) given terminal Vbat and cell temperature.
+    fn dt_hardware_current_cap_a(&self, v_term_mv: f64) -> f64 {
+        if self.t_cell_c >= 55.0 {
+            return 0.0;
+        }
+        if self.t_cell_c >= 48.0 {
+            return 3.175; // JEITA FFC 48..55°C fallback
+        }
+        let ffc_step_a: f64 = if v_term_mv <= 4450.0 {
+            22.0
+        } else if v_term_mv <= 4520.0 {
+            16.0
+        } else if v_term_mv <= 4560.0 {
+            12.4
+        } else if v_term_mv <= 4580.0 {
+            9.525
+        } else {
+            3.239
+        };
+        // Also enforce DT max_power = 120 W at pack voltage (4:1 CP input ~= pack / 0.965)
+        let power_cap_a = Self::DT_MAX_POWER_W / (v_term_mv / 1000.0).max(3.6);
+        ffc_step_a.min(power_cap_a).min(Self::DT_DIV4_MAX_A)
+    }
+
+    /// DT `mca_strategy_quick_charge/vfc_iout_fsw_map` switching frequency (kHz).
+    fn dt_cp_fsw_khz(i_a: f64) -> f64 {
+        if i_a >= 16.0 {
+            750.0
+        } else if i_a >= 11.0 {
+            600.0
+        } else if i_a >= 7.0 {
+            450.0
+        } else if i_a >= 3.5 {
+            350.0
+        } else {
+            300.0
+        }
+    }
+
+    /// Advance `dt_s` seconds with requested current `req_current_a` (A).
+    /// Returns `(readings_7, raw_cell_mc, board_mc, cp_mc, actual_i_a, v_term_uv)`.
+    fn step(&mut self, req_current_a: f64, dt_s: f64) -> ([Option<i64>; 7], i64, i64, i64, f64, i64) {
+        let v_ocv = self.v_ocv();
+        let v_est_mv = (v_ocv + req_current_a.clamp(0.0, Self::DT_DIV4_MAX_A) * Self::R_INT_OHM) * 1000.0;
+        let hw_cap = self.dt_hardware_current_cap_a(v_est_mv);
+        let i = req_current_a.clamp(0.0, hw_cap);
+        let v_term = v_ocv + i * Self::R_INT_OHM;
+        self.soc = (self.soc + (i * dt_s) / (Self::CAP_AH * 3600.0)).min(1.0);
+
+        // Single charge pump (`cp-num = 1`, `cp_master`): conduction + fsw-dependent switching loss
+        let fsw_scale = Self::dt_cp_fsw_khz(i) / 600.0;
+        let p_cp = (0.026 * v_term * i + 0.0028 * i * i) * (0.7 + 0.3 * fsw_scale);
+        // 1S 6500 mAh Si-C cell Joule heating
+        let p_cell = Self::R_INT_OHM * i * i;
+        let total_w = 0.8 + p_cp + p_cell;
+
+        // Board sees ambient + total dissipation; single CP sits +5.2°C/W above board (fast tau=14s).
+        let board_target = self.ambient_c + 1.65 * total_w + 0.35 * (self.t_cp_c - self.t_board_c);
+        let cp_target = self.t_board_c + 5.2 * p_cp;
+        let cell_target = self.ambient_c + 1.45 * (p_cell + 0.45 * p_cp) + 0.25 * (self.t_board_c - self.t_cell_c);
+        let chassis_target = self.ambient_c + 1.35 * total_w;
+
+        self.t_cp_c += (cp_target - self.t_cp_c) * (dt_s / 14.0).min(1.0);
+        self.t_board_c += (board_target - self.t_board_c) * (dt_s / 32.0).min(1.0);
+        self.t_cell_c += (cell_target - self.t_cell_c) * (dt_s / 150.0).min(1.0);
+        self.t_chassis_c += (chassis_target - self.t_chassis_c) * (dt_s / 100.0).min(1.0);
+
+        // Simulated high-current fuel-gauge NTC ground-bounce droop (-0.35°C/A above 12A, max -3.5°C)
+        let ntc_droop_c = ((i - 12.0).max(0.0) * 0.35).min(3.5);
+        let reported_cell_mc = ((self.t_cell_c - ntc_droop_c) * 1000.0) as i64;
+        let board_mc = (self.t_board_c * 1000.0) as i64;
+        let cp_mc = (self.t_cp_c * 1000.0) as i64;
+        let chassis_mc = (self.t_chassis_c * 1000.0) as i64;
+
+        let readings = [
+            Some(reported_cell_mc),      // battery
+            Some(chassis_mc - 300),      // pa_therm0 (live idle: ~0.3°C under quiet_therm)
+            Some(chassis_mc - 200),      // pa_therm1
+            Some(chassis_mc),            // quiet_therm
+            Some(cp_mc),                 // charger_therm
+            Some(chassis_mc - 100),      // wifi_therm
+            Some(chassis_mc + 500),      // cpu_therm
+        ];
+        (readings, reported_cell_mc, board_mc, cp_mc, i, (v_term * 1_000_000.0) as i64)
+    }
+}
+
+struct FastCharge120WReport {
+    start_vsensor_c: f64,
+    min_vsensor_c: f64,
+    max_10s_vsensor_jump_c: f64,
+    min_charge_temp_c: f64,
+    peak_true_cell_c: f64,
+    peak_cp_c: f64,
+    peak_i_a: f64,
+    final_fcc_a: f64,
+    end_soc_pct: f64,
+    droop_rejections: u32,
+}
+
+fn run_120w_charge_sim(guarded: bool, max_fcc_ua: i64) -> FastCharge120WReport {
+    const WEIGHTS: [i64; 7] = [242, 424, -165, 715, -228, 222, -268];
+    const COMP: i64 = 1034;
+
+    // Start at 29°C ambient, 33.5°C cell, 20% SoC (realistic 120W plug-in point where
+    // V_ocv ≈ 3.79V so 22A hits ~4.12V < 4.45V FFC step-1 ceiling -> full 120W div4 burst).
+    let mut plant = FastCharge120WPlant::new(29.0, 33.5, 0.20);
+    let mut sic = SicAlgo::new();
+    sic.set_plugged_override(Some(true));
+    let mut vs_kf = KalmanFilter::new();
+    let mut ct_guard = ChargeTempGuard::new();
+
+    // Seed 5 idle ticks at 0A before plugging 120W charger.
+    let mut start_vsensor_c = 33.5;
+    for _ in 0..5 {
+        let (readings, cell_mc, board_mc, cp_mc, _, _) = plant.step(0.0, 1.0);
+        let raw_vs = if guarded {
+            compute_vsensor0_raw(&readings, false).unwrap()
+        } else {
+            let ws: i64 = readings.iter().zip(WEIGHTS.iter()).map(|(r, &w)| r.unwrap() * w).sum();
+            let sw: i64 = WEIGHTS.iter().sum();
+            ws / sw + COMP
+        };
+        start_vsensor_c = vs_kf.update_dt(raw_vs, 1.0) as f64 / 1000.0;
+        let _ = ct_guard.fuse(cell_mc, board_mc, cp_mc, 6_000, 800, 200, 0, 1.0);
+    }
+
+    let mut vs_hist: Vec<f64> = Vec::with_capacity(600);
+    let mut min_vsensor_c = f64::MAX;
+    let mut min_charge_temp_c = f64::MAX;
+    let mut peak_true_cell_c = 0.0f64;
+    let mut peak_cp_c = 0.0f64;
+    let mut peak_i_a = 0.0f64;
+    let mut droop_rejections = 0u32;
+    let mut current_a = (max_fcc_ua as f64 / 1_000_000.0).min(22.0);
+
+    for _sec in 0..600 {
+        let (mut readings, cell_mc, board_mc, cp_mc, actual_i_a, v_term_uv) =
+            plant.step(current_a, 1.0);
+        peak_i_a = peak_i_a.max(actual_i_a);
+        let chg_ua = (actual_i_a * 1_000_000.0) as i64;
+        let fast = chg_ua >= FAST_CHARGE_CURRENT_UA;
+
+        let charge_temp_mc = if guarded {
+            let (ct, eff_cell, droop) = ct_guard.fuse(cell_mc, board_mc, cp_mc, 6_000, 800, 200, chg_ua, 1.0);
+            if droop {
+                droop_rejections += 1;
+                readings[0] = Some(eff_cell);
+            }
+            ct
+        } else {
+            (cell_mc * 800 + (board_mc - 6_000) * 200) / 1000
+        };
+        min_charge_temp_c = min_charge_temp_c.min(charge_temp_mc as f64 / 1000.0);
+
+        let raw_vs = if guarded {
+            compute_vsensor0_raw(&readings, fast).unwrap()
+        } else {
+            let ws: i64 = readings.iter().zip(WEIGHTS.iter()).map(|(r, &w)| r.unwrap() * w).sum();
+            let sw: i64 = WEIGHTS.iter().sum();
+            ws / sw + COMP
+        };
+        let vs_c = vs_kf.update_dt(raw_vs, 1.0) as f64 / 1000.0;
+        vs_hist.push(vs_c);
+        min_vsensor_c = min_vsensor_c.min(vs_c);
+
+        sic.run_with_feedforward_dt(
+            charge_temp_mc,
+            cell_mc,
+            cp_mc,
+            38_000,
+            max_fcc_ua,
+            1_110_000, // live onyx min_fcc = 1110000 µA
+            chg_ua,
+            v_term_uv,
+            1.0,
+        );
+        // Hardware charge pump follows FCC setpoint with ~1.5s electrical settle
+        let target_a = (sic.applied_fcc_ua() as f64 / 1_000_000.0).clamp(0.8, 22.0);
+        current_a += (target_a - current_a) * 0.5;
+
+        peak_true_cell_c = peak_true_cell_c.max(plant.t_cell_c);
+        peak_cp_c = peak_cp_c.max(plant.t_cp_c);
+    }
+
+    let max_10s_vsensor_jump_c = vs_hist
+        .windows(11)
+        .map(|w| w[10] - w[0])
+        .fold(0.0f64, f64::max);
+
+    FastCharge120WReport {
+        start_vsensor_c,
+        min_vsensor_c,
+        max_10s_vsensor_jump_c,
+        min_charge_temp_c,
+        peak_true_cell_c,
+        peak_cp_c,
+        peak_i_a,
+        final_fcc_a: current_a,
+        end_soc_pct: plant.soc * 100.0,
+        droop_rejections,
+    }
+}
+
+#[test]
+fn sim_120w_fast_charge_droop_and_jump_regression() {
+    // Test against real onyx DT div4 ceiling (22A / 120W) AND current policy_envelope (20A).
+    let legacy = run_120w_charge_sim(false, 22_000_000);
+    let fixed = run_120w_charge_sim(true, 22_000_000);
+    let fixed_20a = run_120w_charge_sim(true, 20_000_000);
+
+    eprintln!(
+        "\n[onyx DT 120W/22A 10m] LEGACY: startVS={:.1}C minVS={:.1}C (drop={:.1}C) max10sJump={:.1}C minCT={:.1}C peakCell={:.1}C peakCP={:.1}C peakI={:.1}A finalI={:.1}A endSoC={:.0}%",
+        legacy.start_vsensor_c, legacy.min_vsensor_c,
+        legacy.start_vsensor_c - legacy.min_vsensor_c,
+        legacy.max_10s_vsensor_jump_c, legacy.min_charge_temp_c,
+        legacy.peak_true_cell_c, legacy.peak_cp_c, legacy.peak_i_a,
+        legacy.final_fcc_a, legacy.end_soc_pct
+    );
+    eprintln!(
+        "[onyx DT 120W/22A 10m] FIXED : startVS={:.1}C minVS={:.1}C (drop={:.1}C) max10sJump={:.1}C minCT={:.1}C peakCell={:.1}C peakCP={:.1}C peakI={:.1}A finalI={:.1}A endSoC={:.0}% droopRej={}",
+        fixed.start_vsensor_c, fixed.min_vsensor_c,
+        fixed.start_vsensor_c - fixed.min_vsensor_c,
+        fixed.max_10s_vsensor_jump_c, fixed.min_charge_temp_c,
+        fixed.peak_true_cell_c, fixed.peak_cp_c, fixed.peak_i_a,
+        fixed.final_fcc_a, fixed.end_soc_pct, fixed.droop_rejections
+    );
+    eprintln!(
+        "[onyx DT 20A env  10m] FIXED : startVS={:.1}C minVS={:.1}C (drop={:.1}C) max10sJump={:.1}C minCT={:.1}C peakCell={:.1}C peakCP={:.1}C peakI={:.1}A finalI={:.1}A endSoC={:.0}% droopRej={}",
+        fixed_20a.start_vsensor_c, fixed_20a.min_vsensor_c,
+        fixed_20a.start_vsensor_c - fixed_20a.min_vsensor_c,
+        fixed_20a.max_10s_vsensor_jump_c, fixed_20a.min_charge_temp_c,
+        fixed_20a.peak_true_cell_c, fixed_20a.peak_cp_c, fixed_20a.peak_i_a,
+        fixed_20a.final_fcc_a, fixed_20a.end_soc_pct, fixed_20a.droop_rejections
+    );
+
+    // 1. Legacy unguarded formula MUST reproduce the user's false-drop bug under 120W.
+    assert!(
+        legacy.start_vsensor_c - legacy.min_vsensor_c >= 3.0,
+        "legacy should reproduce >=3°C false VSENSOR0 drop under 120W (got {:.1}C)",
+        legacy.start_vsensor_c - legacy.min_vsensor_c
+    );
+    assert!(
+        legacy.min_charge_temp_c < 31.5,
+        "legacy charge_temp should reproduce false NTC droop below 31.5°C (got {:.1}C)",
+        legacy.min_charge_temp_c
+    );
+
+    // 2. Fixed path MUST eliminate false VSENSOR0 drop, false charge_temp droop, and sudden jump.
+    assert!(
+        fixed.start_vsensor_c - fixed.min_vsensor_c < 0.8,
+        "fixed VSENSOR0 falsely dropped by {:.1}C under 120W",
+        fixed.start_vsensor_c - fixed.min_vsensor_c
+    );
+    assert!(
+        fixed.min_charge_temp_c >= 33.0,
+        "fixed charge_temp dropped under NTC droop: {:.1}C",
+        fixed.min_charge_temp_c
+    );
+    assert!(
+        fixed.max_10s_vsensor_jump_c < 2.0,
+        "fixed VSENSOR0 had a sudden 10s jump of {:.1}C",
+        fixed.max_10s_vsensor_jump_c
+    );
+    assert!(
+        fixed.droop_rejections > 0,
+        "ChargeTempGuard should have actively caught the 120W NTC droop"
+    );
+    assert!(
+        fixed.peak_true_cell_c < 45.5,
+        "120W charging overheated true cell to {:.1}C",
+        fixed.peak_true_cell_c
+    );
+    assert!(
+        fixed.peak_cp_c < 72.0,
+        "120W charging overheated charge pump to {:.1}C",
+        fixed.peak_cp_c
+    );
+    assert!(
+        fixed_20a.start_vsensor_c - fixed_20a.min_vsensor_c < 0.8,
+        "20A policy_envelope VSENSOR0 falsely dropped by {:.1}C",
+        fixed_20a.start_vsensor_c - fixed_20a.min_vsensor_c
+    );
 }
